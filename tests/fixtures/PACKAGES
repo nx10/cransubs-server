@@ -1,0 +1,90 @@
+Package: a11yShiny
+Version: 0.1.4
+Depends: R (>= 4.1)
+Imports: shiny (>= 1.9.0), htmltools (>= 0.5.0), DT, ggplot2, rlang
+Suggests: devtools, covr, knitr, rmarkdown, bslib (>= 0.5.0), testthat
+        (>= 3.0.0)
+License: EUPL-1.2
+MD5sum: 7d459dbea2fc8efaa5d670ba6433c558
+NeedsCompilation: no
+Published: 2026-05-27 07:50:09 UTC
+
+Package: a5R
+Version: 1.0.0
+Depends: R (>= 4.2)
+Imports: cli, rlang (>= 1.1.0), units, utils, vctrs (>= 0.6.0), wk (>=
+        0.9.0)
+Suggests: arrow, grid, knitr, parallel, pillar, rmarkdown, sf, terra,
+        testthat (>= 3.0.0), tibble, tidyr, withr
+License: Apache License (>= 2)
+MD5sum: ccffda79d56dd3e935dd3de1d60e4820
+NeedsCompilation: yes
+Published: 2026-10-19 10:20:11 UTC
+
+Package: AalenJohansen
+Version: 1.0
+Suggests: knitr, rmarkdown
+License: GPL (>= 2)
+MD5sum: d7eb2a6275daa6af43bf8a980398b312
+NeedsCompilation: no
+Published: 2023-03-01 10:42:09 UTC
+
+Package: ABC.RAP
+Version: 0.9.0
+Depends: R (>= 3.1.0)
+Imports: graphics, stats, utils
+Suggests: knitr, rmarkdown
+License: GPL-3
+MD5sum: 38c65a7251d28ef2462ee430ded95700
+NeedsCompilation: no
+Published: 2016-10-20 10:52:16
+
+Package: MASS
+Version: 7.3-66
+Priority: recommended
+Depends: R (>= 4.4.0), grDevices, graphics, stats, utils
+Imports: methods
+Suggests: lattice, nlme, nnet, survival
+License: GPL-2 | GPL-3
+MD5sum: 272648f9e6c9f1855417b099ea03ee46
+NeedsCompilation: yes
+Published: 2026-07-15 10:58:26 UTC
+
+Package: pulso
+Version: 0.2.1
+Depends: R (>= 4.1.0)
+Imports: httr2 (>= 1.0.0), jsonlite (>= 1.8.0), tibble (>= 3.2.0),
+        rlang (>= 1.1.0), cli (>= 3.6.0), fs (>= 1.6.0), digest (>=
+        0.6.0), data.table (>= 1.14.0), dplyr (>= 1.0.0), readxl (>=
+        1.4.0), xml2 (>= 1.3.0)
+Suggests: haven (>= 2.5.0), vctrs (>= 0.6.0), tidyr, testthat (>=
+        3.2.0), withr, knitr, rmarkdown
+License: MIT + file LICENSE
+MD5sum: 1cedcd85c2951eed81ab43d52d3937fa
+NeedsCompilation: no
+Published: 2026-11-28 04:30:02 UTC
+
+Package: zoo
+Version: 1.9-1
+Depends: R (>= 3.1.0), stats
+Imports: utils, graphics, grDevices, lattice (>= 0.20-27)
+Suggests: AER, coda, chron, ggplot2 (>= 3.5.0), knitr, mondate, scales,
+        stinepack, strucchange, timeDate, timeSeries (>= 4021.104),
+        tinyplot, tis, tseries, xts
+License: GPL-2 | GPL-3
+MD5sum: d948b0cd582fea7c99faa2cdbe5cf305
+NeedsCompilation: yes
+Published: 2026-09-25 09:10:02 UTC
+
+Package: MASS
+Version: 7.3-66
+Priority: recommended
+Depends: R (>= 4.7), grDevices, graphics, stats, utils
+Imports: methods
+Suggests: lattice, nlme, nnet, survival
+License: GPL-2 | GPL-3
+MD5sum: 272648f9e6c9f1855417b099ea03ee46
+NeedsCompilation: yes
+Path: 4.7.0/Recommended
+Published: 2026-07-15 10:58:26 UTC
+
