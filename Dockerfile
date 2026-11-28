@@ -12,6 +12,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # Runtime image
 FROM debian:trixie-slim
 
+# HTTPS (rustls) verifies certificates against the system CA store.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
 # Run as "app" user
 RUN useradd -ms /bin/bash app
 

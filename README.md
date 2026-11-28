@@ -1,38 +1,32 @@
 # CRAN submission tracker server
 
-A small [axum](https://github.com/tokio-rs/axum) server that tracks package submissions to CRAN.
-It lists every `<pkg>_<version>.tar.gz` file under `ftp://cran.r-project.org/incoming`
-(recursively, up to two folder levels deep) and serves the result as JSON to a static
-SvelteKit front end.
-
-The snapshot is cached for 5 minutes. Refreshes are lazy and run in the background:
-a request for stale data is answered right away with the cached snapshot while a new one
-is captured, so CRAN is only contacted while someone is visiting. Only the very first
-request after startup waits for the capture, which takes about 20 s, and for at most 60 s.
-A failed capture keeps the previous data and is retried after 30 s.
+Backend for [cransubs](https://github.com/nx10/cransubs). It lists the package tarballs in CRAN's incoming FTP queue and serves them as JSON. Each package is tagged as new, update or unarchival. The snapshot is cached for 5 minutes and refreshed in the background, and only while someone is visiting.
 
 ## Endpoints
 
-- `GET /` returns a plain-text greeting. It never contacts CRAN, so it serves as the health check.
-- `GET /snap` returns the snapshot: `{ "update_interval": <seconds>, "snapshot": { "capture_time",
-  "capture_duration" (ms), "submissions": [{ "request_time", "folder", "file_time", "file_bytes",
-  "pkg_name", "pkg_version" }] } }`. Times are UTC. CRAN's FTP server reports Vienna local time,
-  which is converted.
+- `GET /snap`: the queue snapshot. Each submission has a `kind` (`new` | `update` | `unarchival` | `null`), and the snapshot has `latest_publication`. It returns `503` until the first capture after startup.
+- `GET /pretest/{pkg}/{version}`: the matching [win-builder pretest](https://win-builder.r-project.org/incoming_pretest/) directory, if any.
+- `GET /health`: always `200 ok`. This is the Fly.io health check.
 
-## Running locally
+## Development
 
 ```sh
-cargo run --release
-curl http://localhost:8080/snap
+cargo run
+curl localhost:8080/snap
+cargo test
 ```
 
-Environment variables:
+| Variable | Default | |
+|---|---|---|
+| `PORT` | `8080` | |
+| `RUST_LOG` | `info` | e.g. `cransubs=debug`; the request log includes a coarse client class, never IPs or user agents |
+| `CACHE_TTL_SECONDS` | `300` | snapshot freshness |
+| `ENRICHMENT_TTL_SECONDS` | `3600` | CRAN package/archive list freshness |
 
-- `PORT`: the port to listen on (default `8080`).
-- `RUST_LOG`: the log level: `error`, `warn`, `info` (default), `debug` or `trace`.
-- `CACHE_TTL_SECONDS`: how long a snapshot counts as fresh (default `300`).
+## Deployment
 
-Each `/snap` request and each FTP capture is logged at INFO level. Usage counters since start
-(requests, captures) are logged after every capture and on shutdown. No client data is logged.
+The server runs on Fly.io. Pushing a version tag that matches `Cargo.toml` runs CI, deploys and creates a GitHub release:
 
-`cargo test` runs the unit tests. The project is deployed on Fly.io (see `fly.toml` and `Dockerfile`).
+```sh
+git tag v0.3.0 && git push origin v0.3.0
+```

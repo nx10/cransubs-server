@@ -8,7 +8,11 @@ anyhow = "1"
 axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
+flate2 = "1"
 regex = "1"
+# rustls (aws-lc-rs) with the platform verifier: on Linux it reads the system CA store,
+# so the runtime image needs ca-certificates. No OpenSSL.
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 suppaftp = "13"

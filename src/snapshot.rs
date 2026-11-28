@@ -1,30 +1,20 @@
 //! Capturing a snapshot of the package submissions in CRAN's incoming FTP folder.
 
-use anyhow::{Context, Result, bail};
-use chrono::{DateTime, NaiveDateTime, SubsecRound, TimeDelta, Utc};
-use chrono_tz::Europe::Vienna;
-use regex::Regex;
-use serde::{Deserialize, Serialize};
-use std::{
-    io,
-    net::{Shutdown, SocketAddr, TcpStream},
-    str::FromStr,
-    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
-    time::Duration,
+use crate::{
+    cran::{Enrichment, Publication},
+    ftp::{self, Abort},
 };
-use suppaftp::{FtpError, FtpStream, list::File};
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, FixedOffset, NaiveDateTime, SubsecRound, TimeZone, Utc};
+use regex::Regex;
+use serde::{Deserialize, Serialize, Serializer};
+use std::{sync::OnceLock, time::Duration};
+use suppaftp::{FtpStream, list::ListParser};
 
-const CRAN_HOST: &str = "cran.r-project.org:21";
 const CRAN_ROOT: &str = "/incoming";
-const CRAN_USER: &str = "anonymous";
-const CRAN_PASSWORD: &str = "anonymous";
 /// How many folder levels below `CRAN_ROOT` are listed.
 const MAX_DEPTH: u32 = 2;
 
-/// Timeout for the DNS lookup and for each TCP connect (control and data connections).
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Read/write timeout on every socket: a server that stops sending fails the capture.
-const IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// Hard limit for a whole capture. When it passes, the capture's sockets are shut down.
 const CAPTURE_DEADLINE: Duration = Duration::from_mins(2);
 
@@ -35,12 +25,24 @@ fn package_file_regex() -> &'static Regex {
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Submission {
-    request_time: DateTime<Utc>,
-    folder: String,
-    file_time: DateTime<Utc>,
-    file_bytes: usize,
-    pkg_name: String,
-    pkg_version: String,
+    pub request_time: DateTime<Utc>,
+    pub folder: String,
+    pub file_time: DateTime<Utc>,
+    pub file_bytes: usize,
+    pub pkg_name: String,
+    pub pkg_version: String,
+}
+
+impl Submission {
+    /// The absolute FTP path of the tarball.
+    pub fn ftp_path(&self) -> String {
+        let file = format!("{}_{}.tar.gz", self.pkg_name, self.pkg_version);
+        if self.folder.is_empty() {
+            format!("{CRAN_ROOT}/{file}")
+        } else {
+            format!("{CRAN_ROOT}/{}/{file}", self.folder)
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -51,7 +53,8 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// A snapshot without submissions, served until the first capture succeeds.
+    /// A snapshot without submissions: the placeholder until the first capture succeeds (it is
+    /// never served; see `Lookup::age`).
     pub fn empty() -> Snapshot {
         Snapshot {
             capture_time: Utc::now(),
@@ -64,138 +67,72 @@ impl Snapshot {
         self.submissions.len()
     }
 
+    /// The submission of `pkg_name` at `pkg_version`. If it is in several folders (e.g. an
+    /// older copy in `archive`), the most recent file wins.
+    pub fn find(&self, pkg_name: &str, pkg_version: &str) -> Option<&Submission> {
+        self.submissions
+            .iter()
+            .filter(|s| s.pkg_name == pkg_name && s.pkg_version == pkg_version)
+            .max_by_key(|s| s.file_time)
+    }
+
+    /// A serializable view of the snapshot that adds `kind` to each submission and
+    /// `latest_publication`, both `null` if `enrichment` is `None`.
+    pub fn enriched<'a>(&'a self, enrichment: Option<&'a Enrichment>) -> EnrichedSnapshot<'a> {
+        EnrichedSnapshot {
+            capture_time: self.capture_time,
+            capture_duration: self.capture_duration,
+            submissions: EnrichedSubmissions {
+                submissions: &self.submissions,
+                enrichment,
+            },
+            latest_publication: enrichment.and_then(Enrichment::latest_publication),
+        }
+    }
+
     /// Captures a fresh snapshot from CRAN's FTP server.
     ///
     /// Every network step is bounded by a timeout, and after `CAPTURE_DEADLINE` the capture
-    /// is aborted, so the returned future always completes. `abort` can also be triggered
-    /// from elsewhere, e.g. on shutdown. The blocking FTP work has finished by the time this
-    /// returns, even on error, so captures never overlap.
+    /// is aborted, so the returned future always completes (see `ftp::session`). `abort` can
+    /// also be triggered from elsewhere, e.g. on shutdown.
     pub async fn capture(abort: Abort) -> Result<Snapshot> {
-        let addrs: Vec<SocketAddr> =
-            tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::lookup_host(CRAN_HOST))
-                .await
-                .context("DNS lookup timed out")?
-                .context("DNS lookup failed")?
-                .collect();
+        ftp::session(abort, CAPTURE_DEADLINE, (), capture_blocking).await
+    }
+}
 
-        let mut task = tokio::task::spawn_blocking({
-            let abort = abort.clone();
-            move || capture_blocking(&addrs, &abort)
-        });
+/// See `Snapshot::enriched`.
+#[derive(Serialize)]
+pub struct EnrichedSnapshot<'a> {
+    capture_time: DateTime<Utc>,
+    capture_duration: i64,
+    submissions: EnrichedSubmissions<'a>,
+    latest_publication: Option<&'a Publication>,
+}
 
-        if let Ok(joined) = tokio::time::timeout(CAPTURE_DEADLINE, &mut task).await {
-            return joined.context("capture task panicked")?;
+struct EnrichedSubmissions<'a> {
+    submissions: &'a [Submission],
+    enrichment: Option<&'a Enrichment>,
+}
+
+impl Serialize for EnrichedSubmissions<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Enriched<'a> {
+            #[serde(flatten)]
+            submission: &'a Submission,
+            kind: Option<crate::cran::Kind>,
         }
-        abort.abort();
-        // Shutting down the sockets unblocks the task promptly; wait for it anyway.
-        let _ = task.await;
-        bail!("capture exceeded the deadline of {CAPTURE_DEADLINE:?}")
+        serializer.collect_seq(self.submissions.iter().map(|submission| Enriched {
+            submission,
+            kind: self.enrichment.map(|e| e.kind(&submission.pkg_name)),
+        }))
     }
 }
 
-/// Lets another thread stop a running capture by shutting down its sockets, which makes any
-/// blocking read or write on them return immediately.
-#[derive(Clone, Debug, Default)]
-pub struct Abort(Arc<Mutex<AbortState>>);
-
-#[derive(Debug, Default)]
-struct AbortState {
-    aborted: bool,
-    control: Option<TcpStream>,
-    data: Option<TcpStream>,
-}
-
-#[derive(Clone, Copy)]
-enum Connection {
-    Control,
-    Data,
-}
-
-impl Abort {
-    pub fn abort(&self) {
-        let mut state = self.lock();
-        state.aborted = true;
-        for socket in [state.control.take(), state.data.take()]
-            .into_iter()
-            .flatten()
-        {
-            let _ = socket.shutdown(Shutdown::Both);
-        }
-    }
-
-    fn is_aborted(&self) -> bool {
-        self.lock().aborted
-    }
-
-    /// Remembers a clone of `socket` so `abort` can shut it down. Fails if already aborted.
-    fn track(&self, socket: &TcpStream, kind: Connection) -> io::Result<()> {
-        let mut state = self.lock();
-        if state.aborted {
-            return Err(io::Error::other("capture aborted"));
-        }
-        let slot = match kind {
-            Connection::Control => &mut state.control,
-            Connection::Data => &mut state.data,
-        };
-        *slot = Some(socket.try_clone()?);
-        Ok(())
-    }
-
-    fn lock(&self) -> MutexGuard<'_, AbortState> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-/// Opens a TCP connection with connect and read/write timeouts, registered with `abort`.
-fn open_connection(addr: SocketAddr, abort: &Abort, kind: Connection) -> io::Result<TcpStream> {
-    let socket = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
-    socket.set_read_timeout(Some(IO_TIMEOUT))?;
-    socket.set_write_timeout(Some(IO_TIMEOUT))?;
-    abort.track(&socket, kind)?;
-    Ok(socket)
-}
-
-fn connect(addrs: &[SocketAddr], abort: &Abort) -> Result<FtpStream> {
-    let mut last_error = None;
-    for &addr in addrs {
-        match open_connection(addr, abort, Connection::Control) {
-            Ok(socket) => {
-                let data_abort = abort.clone();
-                let ftp =
-                    FtpStream::connect_with_stream(socket)?.passive_stream_builder(move |addr| {
-                        open_connection(addr, &data_abort, Connection::Data)
-                            .map_err(FtpError::ConnectionError)
-                    });
-                return Ok(ftp);
-            }
-            Err(err) => last_error = Some(err),
-        }
-    }
-    match last_error {
-        Some(err) => Err(err).with_context(|| format!("could not connect to {CRAN_HOST}")),
-        None => bail!("{CRAN_HOST} did not resolve to any address"),
-    }
-}
-
-fn capture_blocking(addrs: &[SocketAddr], abort: &Abort) -> Result<Snapshot> {
-    let mut ftp = connect(addrs, abort)?;
-    ftp.login(CRAN_USER, CRAN_PASSWORD)?;
-
+fn capture_blocking(ftp: &mut FtpStream) -> Result<Snapshot> {
     let capture_time = Utc::now();
-    let submissions = match list_recursive(&mut ftp) {
-        Ok(Some(submissions)) => submissions,
-        Ok(None) => {
-            tracing::warn!("LIST -R returned no folder headers; crawling folder by folder");
-            crawl_folders(&mut ftp, abort)?
-        }
-        Err(err) if !abort.is_aborted() => {
-            tracing::warn!("LIST -R failed ({err:#}); crawling folder by folder");
-            crawl_folders(&mut ftp, abort)?
-        }
-        Err(err) => return Err(err),
-    };
-
-    let _ = ftp.quit();
+    // No per-folder fallback: if this fails, the cache keeps the old data and retries.
+    let submissions = list_recursive(ftp)?;
 
     Ok(Snapshot {
         capture_time: capture_time.round_subsecs(0),
@@ -206,77 +143,109 @@ fn capture_blocking(addrs: &[SocketAddr], abort: &Abort) -> Result<Snapshot> {
     })
 }
 
-/// Lists everything below `CRAN_ROOT` with a single `LIST -R`, which is much faster than one
-/// `LIST` per folder. Returns `None` if the server ignored `-R`.
-fn list_recursive(ftp: &mut FtpStream) -> Result<Option<Vec<Submission>>> {
+/// Lists everything below `CRAN_ROOT` with a single `LIST -R`.
+fn list_recursive(ftp: &mut FtpStream) -> Result<Vec<Submission>> {
     let request_time = Utc::now().round_subsecs(0);
     let lines = ftp
         .list(Some(&format!("-R {CRAN_ROOT}")))
         .with_context(|| format!("LIST -R {CRAN_ROOT} failed"))?;
-    parse_recursive_listing(&lines, request_time)
+    parse_recursive_listing(&lines, request_time)?
+        .context("LIST -R returned no folder headers (server ignored -R)")
+}
+
+/// How many unparsable entry lines a listing may have: isolated odd lines are skipped, but
+/// more than 5% of the entry lines (at least 1) or more than 20 fail the capture.
+fn max_skipped_lines(entry_lines: usize) -> usize {
+    (entry_lines / 20).clamp(1, 20)
 }
 
 /// Parses `ls -lR` output: blocks of a `<folder>:` header, an optional `total N` line and
-/// entry lines. Returns `None` if there are no headers, i.e. the output is not recursive.
+/// entry lines. Entries before the first header belong to `CRAN_ROOT`. Returns `None` if
+/// there are no headers, i.e. the output is not recursive.
+///
+/// Blocks deeper than `MAX_DEPTH` are ignored. Unparsable entry lines are logged and skipped,
+/// as are malformed headers within `MAX_DEPTH` together with their blocks. The listing is
+/// rejected, so the capture fails and the previous snapshot is kept, if too many lines were
+/// skipped (see `max_skipped_lines`) or if no entry line could be parsed at all.
 fn parse_recursive_listing(
     lines: &[impl AsRef<str>],
     request_time: DateTime<Utc>,
 ) -> Result<Option<Vec<Submission>>> {
+    enum Block<'a> {
+        Listed(&'a str),
+        TooDeep,
+        Malformed,
+    }
     let mut seen_header = false;
-    // The folder of the current block, or `None` if it is deeper than `MAX_DEPTH`.
-    let mut folder: Option<&str> = None;
+    let mut block = Block::Listed(CRAN_ROOT);
     let mut submissions = Vec::new();
+    let mut entry_lines = 0;
+    let mut skipped = 0;
 
     for line in lines {
         let line = line.as_ref();
         if let Some(header) = line.strip_suffix(':').filter(|h| h.starts_with(CRAN_ROOT)) {
             seen_header = true;
-            folder = (folder_depth(header) <= MAX_DEPTH).then_some(header);
+            block = if folder_depth(header) > MAX_DEPTH {
+                Block::TooDeep
+            } else if is_valid_folder(header) {
+                Block::Listed(header)
+            } else {
+                tracing::warn!("Skipping block of malformed folder header {line:?}");
+                entry_lines += 1;
+                skipped += 1;
+                Block::Malformed
+            };
             continue;
         }
-        let Some(folder) = folder else { continue };
         if line.trim().is_empty() || line.starts_with("total ") {
             continue;
         }
-        // Folders show up again as headers of their own blocks.
-        if let ListEntry::Submission(submission) = parse_list_line(line, folder, request_time)? {
-            submissions.push(submission);
-        }
-    }
-
-    Ok(seen_header.then_some(submissions))
-}
-
-/// Fallback for `list_recursive`: one `LIST` per folder, down to `MAX_DEPTH`.
-fn crawl_folders(ftp: &mut FtpStream, abort: &Abort) -> Result<Vec<Submission>> {
-    let mut submissions = Vec::new();
-    let mut folders: Vec<(u32, String)> = vec![(0, CRAN_ROOT.to_owned())];
-
-    while let Some((depth, folder)) = folders.pop() {
-        if abort.is_aborted() {
-            bail!("capture aborted");
-        }
-        let request_time = Utc::now().round_subsecs(0);
-        let lines = ftp
-            .list(Some(&folder))
-            .with_context(|| format!("LIST {folder} failed"))?;
-        for line in lines {
-            match parse_list_line(&line, &folder, request_time)? {
-                ListEntry::Folder(name) if depth < MAX_DEPTH => {
-                    folders.push((depth + 1, format!("{folder}/{name}")));
-                }
-                ListEntry::Submission(submission) => submissions.push(submission),
-                ListEntry::Folder(_) | ListEntry::Other => {}
+        let folder = match block {
+            Block::Listed(folder) => folder,
+            Block::TooDeep => continue,
+            Block::Malformed => {
+                entry_lines += 1;
+                skipped += 1;
+                continue;
+            }
+        };
+        entry_lines += 1;
+        match parse_list_line(line, folder, request_time) {
+            Ok(ListEntry::Submission(submission)) => submissions.push(submission),
+            Ok(ListEntry::Folder | ListEntry::Other) => {}
+            Err(err) => {
+                skipped += 1;
+                tracing::warn!("Skipping line in {folder}: {err:#}");
             }
         }
     }
 
-    Ok(submissions)
+    if skipped > 0 && skipped == entry_lines {
+        bail!("none of the {entry_lines} entry lines could be parsed");
+    }
+    if skipped > max_skipped_lines(entry_lines) {
+        bail!("{skipped} of {entry_lines} entry lines unparsable");
+    }
+    Ok(seen_header.then_some(submissions))
+}
+
+/// Whether `folder` is `CRAN_ROOT` or a plain path below it (no empty, `.` or `..` parts).
+fn is_valid_folder(folder: &str) -> bool {
+    folder == CRAN_ROOT
+        || folder
+            .strip_prefix(CRAN_ROOT)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .is_some_and(|rest| {
+                rest.split('/')
+                    .all(|part| !part.trim().is_empty() && part != "." && part != "..")
+            })
 }
 
 #[derive(Debug, PartialEq)]
 enum ListEntry {
-    Folder(String),
+    /// Folders show up again as headers of their own `LIST -R` blocks.
+    Folder,
     Submission(Submission),
     /// Symlinks and files that are not package tarballs.
     Other,
@@ -284,9 +253,12 @@ enum ListEntry {
 
 /// Parses one line of a `LIST` of `folder` (an absolute path below `CRAN_ROOT`).
 fn parse_list_line(line: &str, folder: &str, request_time: DateTime<Utc>) -> Result<ListEntry> {
-    let file = File::from_str(line).with_context(|| format!("unparsable LIST line {line:?}"))?;
+    // CRAN's server sends `ls -l` lines. `File::from_str` would fall back to reading any
+    // unparsable line as a bare file name, so only the POSIX format is accepted.
+    let file =
+        ListParser::parse_posix(line).with_context(|| format!("unparsable LIST line {line:?}"))?;
     if file.is_directory() {
-        return Ok(ListEntry::Folder(file.name().to_owned()));
+        return Ok(ListEntry::Folder);
     }
     if !file.is_file() {
         return Ok(ListEntry::Other);
@@ -295,14 +267,13 @@ fn parse_list_line(line: &str, folder: &str, request_time: DateTime<Utc>) -> Res
         return Ok(ListEntry::Other);
     };
 
-    // LIST times are in the server's local time (Vienna); suppaftp parses them as UTC,
-    // so take the naive wall-clock time and reinterpret it.
+    // suppaftp reads the LIST time as UTC; take the naive wall-clock time and reinterpret it.
     let wall_clock = DateTime::<Utc>::from(file.modified()).naive_utc();
 
     Ok(ListEntry::Submission(Submission {
         request_time,
         folder: relative_folder(folder).to_owned(),
-        file_time: vienna_to_utc(wall_clock),
+        file_time: ftp_time_to_utc(wall_clock),
         file_bytes: file.size(),
         pkg_name: caps[1].to_owned(),
         pkg_version: caps[2].to_owned(),
@@ -326,63 +297,68 @@ fn folder_depth(folder: &str) -> u32 {
     }
 }
 
-/// Converts a Vienna wall-clock time to UTC.
+/// Converts a time from CRAN's FTP server (`LIST` or `MDTM`) to UTC.
 ///
-/// An ambiguous time (autumn fall-back hour) maps to its earlier instant. A time in the
-/// spring-forward gap cannot exist; it is read as if the clock had not been moved forward
-/// yet, i.e. shifted one hour forward into summer time.
-fn vienna_to_utc(wall_clock: NaiveDateTime) -> DateTime<Utc> {
-    wall_clock
-        .and_local_timezone(Vienna)
-        .earliest()
-        .or_else(|| {
-            (wall_clock + TimeDelta::hours(1))
-                .and_local_timezone(Vienna)
-                .earliest()
-        })
+/// The server reports a fixed UTC+1 all year, without DST: checked against HTTPS
+/// Last-Modified, e.g. ACEP 2026-06-14 06:30:14Z has MDTM 07:30:14 and LIST `Jun 14 07:30`.
+pub fn ftp_time_to_utc(wall_clock: NaiveDateTime) -> DateTime<Utc> {
+    let offset = FixedOffset::east_opt(3600).expect("valid offset");
+    offset
+        .from_local_datetime(&wall_clock)
+        .single()
         .map_or_else(|| wall_clock.and_utc(), |t| t.with_timezone(&Utc))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{Datelike, NaiveDate, TimeZone, Timelike};
-
-    fn vienna(y: i32, m: u32, d: u32, h: u32, min: u32) -> DateTime<Utc> {
-        let naive = NaiveDate::from_ymd_opt(y, m, d)
-            .unwrap()
-            .and_hms_opt(h, min, 0)
-            .unwrap();
-        vienna_to_utc(naive)
-    }
+    use chrono::{Datelike, Timelike};
 
     fn utc(y: i32, m: u32, d: u32, h: u32, min: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(y, m, d, h, min, 0).unwrap()
     }
 
-    #[test]
-    fn vienna_winter_is_utc_plus_one() {
-        assert_eq!(vienna(2024, 1, 15, 6, 2), utc(2024, 1, 15, 5, 2));
+    fn ftp(s: &str) -> DateTime<Utc> {
+        ftp_time_to_utc(NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").unwrap())
+    }
+
+    fn rfc3339(s: &str) -> DateTime<Utc> {
+        s.parse().unwrap()
     }
 
     #[test]
-    fn vienna_summer_is_utc_plus_two() {
-        assert_eq!(vienna(2024, 7, 15, 6, 2), utc(2024, 7, 15, 4, 2));
+    fn ftp_times_are_utc_plus_one_in_summer() {
+        // MDTM vs. HTTPS Last-Modified of files under /pub/R/src/contrib.
+        assert_eq!(ftp("2024-08-16 10:10:08"), rfc3339("2024-08-16T09:10:08Z")); // AATtools
+        assert_eq!(ftp("2025-07-16 19:20:06"), rfc3339("2025-07-16T18:20:06Z")); // ACDm
+        assert_eq!(ftp("2026-06-14 07:30:14"), rfc3339("2026-06-14T06:30:14Z")); // ACEP
     }
 
     #[test]
-    fn vienna_ambiguous_hour_maps_to_earlier_instant() {
-        // 2024-10-27 03:00 CEST -> 02:00 CET, so 02:30 occurs twice; the first is CEST.
-        assert_eq!(vienna(2024, 10, 27, 2, 30), utc(2024, 10, 27, 0, 30));
+    fn ftp_times_are_utc_plus_one_in_winter() {
+        assert_eq!(ftp("2026-11-20 09:13:59"), rfc3339("2026-11-20T08:13:59Z")); // DemogAnr
+        assert_eq!(ftp("2024-01-15 06:02:00"), utc(2024, 1, 15, 5, 2));
     }
 
     #[test]
-    fn vienna_gap_is_shifted_into_summer_time() {
-        // 2024-03-31 02:00 CET -> 03:00 CEST, so 02:30 does not exist.
-        assert_eq!(vienna(2024, 3, 31, 2, 30), utc(2024, 3, 31, 1, 30));
-        // The instants around the gap stay in order.
-        assert!(vienna(2024, 3, 31, 1, 59) < vienna(2024, 3, 31, 2, 30));
-        assert!(vienna(2024, 3, 31, 2, 30) < vienna(2024, 3, 31, 3, 31));
+    fn ftp_times_ignore_dst_transitions() {
+        // 02:30 does not exist in Vienna on 2026-03-29 and occurs twice on 2026-10-25; the
+        // FTP server's fixed offset has neither problem.
+        assert_eq!(ftp("2026-03-29 02:30:00"), utc(2026, 3, 29, 1, 30));
+        assert_eq!(ftp("2026-10-25 02:30:00"), utc(2026, 10, 25, 1, 30));
+        assert!(ftp("2026-03-29 01:59:00") < ftp("2026-03-29 02:30:00"));
+    }
+
+    #[test]
+    fn parses_summer_list_time() {
+        // ACEP's LIST line shows `Jun 14 07:30` for 2026-06-14 06:30:14Z.
+        let line = "-rw-r--r--    1 1027     1001        42 Jun 14 07:30 ACEP_1.0.tar.gz";
+        let ListEntry::Submission(sub) = parse_list_line(line, "/incoming", Utc::now()).unwrap()
+        else {
+            panic!("expected a submission");
+        };
+        let t = sub.file_time;
+        assert_eq!((t.month(), t.day(), t.hour(), t.minute()), (6, 14, 6, 30));
     }
 
     #[test]
@@ -396,7 +372,7 @@ mod tests {
             ListEntry::Submission(Submission {
                 request_time,
                 folder: "pretest/sub".to_owned(),
-                // midnight in Vienna (winter)
+                // midnight at the FTP server time (UTC+1)
                 file_time: utc(2024, 1, 14, 23, 0),
                 file_bytes: 1_234_567,
                 pkg_name: "mypkg.data".to_owned(),
@@ -418,7 +394,7 @@ mod tests {
             ("pkg", "0.1")
         );
         assert_eq!(sub.file_bytes, 42);
-        // 06:02 Vienna winter time
+        // 06:02 at UTC+1
         let t = sub.file_time;
         assert_eq!((t.month(), t.day(), t.hour(), t.minute()), (1, 15, 5, 2));
     }
@@ -429,7 +405,7 @@ mod tests {
         let dir = "drwxr-xr-x    2 1027     1001         4096 Nov 27 06:02 pretest";
         assert_eq!(
             parse_list_line(dir, "/incoming", t).unwrap(),
-            ListEntry::Folder("pretest".to_owned())
+            ListEntry::Folder
         );
         let other = "-rw-r--r--    1 1027     1001          10 Nov 27 06:02 README";
         assert_eq!(
@@ -488,6 +464,155 @@ mod tests {
             parse_recursive_listing(&listing, Utc::now())
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn recursive_listing_keeps_root_entries_before_the_first_header() {
+        let listing = [
+            "-rw-r--r--    1 1027     1001          200 Jan 15  2024 top_1.0.tar.gz",
+            "drwxr-xr-x    3 1027     1001         4096 Jan 15  2024 KH",
+            "",
+            "/incoming/KH:",
+            "-rw-r--r--    1 1027     1001          300 Jan 15  2024 kh_2.0.tar.gz",
+        ];
+        let submissions = parse_recursive_listing(&listing, Utc::now())
+            .unwrap()
+            .unwrap();
+        let found: Vec<_> = submissions
+            .iter()
+            .map(|s| (s.folder.as_str(), s.pkg_name.as_str()))
+            .collect();
+        assert_eq!(found, [("", "top"), ("KH", "kh")]);
+    }
+
+    const BAD_LINES: [&str; 2] = [
+        "this is not a LIST line",
+        "-rw-r--r--    1 1027     1001          200 Xyz 15  2024 badmonth_1.0.tar.gz",
+    ];
+
+    /// A `/incoming` listing with `good` tarballs and `bad` unparsable lines.
+    fn listing(good: usize, bad: usize) -> Vec<String> {
+        let mut lines = vec!["/incoming:".to_owned()];
+        lines.extend((0..good).map(|i| {
+            format!("-rw-r--r--    1 1027     1001          200 Jan 15  2024 p{i}_1.0.tar.gz")
+        }));
+        lines.extend((0..bad).map(|i| BAD_LINES[i % 2].to_owned()));
+        lines
+    }
+
+    #[test]
+    fn recursive_listing_skips_isolated_unparsable_lines() {
+        for bad in BAD_LINES {
+            assert!(
+                parse_list_line(bad, "/incoming", Utc::now()).is_err(),
+                "{bad}"
+            );
+        }
+        let few = parse_recursive_listing(&listing(3, 1), Utc::now());
+        assert_eq!(few.unwrap().unwrap().len(), 3);
+        // 2 of 40 entry lines is 5%.
+        let some = parse_recursive_listing(&listing(38, 2), Utc::now());
+        assert_eq!(some.unwrap().unwrap().len(), 38);
+    }
+
+    #[test]
+    fn recursive_listing_with_only_unparsable_lines_fails() {
+        assert!(parse_recursive_listing(&listing(0, 1), Utc::now()).is_err());
+        assert!(parse_recursive_listing(&listing(0, 3), Utc::now()).is_err());
+    }
+
+    #[test]
+    fn empty_queue_with_an_odd_line_succeeds() {
+        // Folder lines parsed fine, so one odd line does not fail the capture.
+        let lines = [
+            "/incoming:",
+            "drwxr-xr-x    2 1027     1001         4096 Nov 27 06:02 pretest",
+            "this is not a LIST line",
+            "",
+            "/incoming/pretest:",
+            "total 0",
+        ];
+        let empty = parse_recursive_listing(&lines, Utc::now())
+            .unwrap()
+            .unwrap();
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn recursive_listing_with_many_unparsable_lines_fails() {
+        // More than 5%.
+        assert!(parse_recursive_listing(&listing(37, 3), Utc::now()).is_err());
+        // More than 20, although below 5%.
+        assert!(parse_recursive_listing(&listing(1000, 20), Utc::now()).is_ok());
+        assert!(parse_recursive_listing(&listing(1000, 21), Utc::now()).is_err());
+        assert_eq!(max_skipped_lines(0), 1);
+        assert_eq!(max_skipped_lines(100), 5);
+        assert_eq!(max_skipped_lines(10_000), 20);
+    }
+
+    /// `listing(good, 0)` followed by a block with `header` and `entries` tarballs.
+    fn with_block(good: usize, header: &str, entries: usize) -> Vec<String> {
+        let mut lines = listing(good, 0);
+        lines.push(header.to_owned());
+        lines.extend((0..entries).map(|i| {
+            format!("-rw-r--r--    1 1027     1001          200 Jan 15  2024 b{i}_1.0.tar.gz")
+        }));
+        lines
+    }
+
+    #[test]
+    fn malformed_header_skips_its_block() {
+        for header in [
+            "/incoming//KH:",
+            "/incoming/KH/:",
+            "/incoming/./KH:",
+            "/incomingfoo:",
+            "/incoming/../etc:",
+        ] {
+            // The header and its 2 lines are 3 skipped lines of 103: within 5%.
+            let parsed = parse_recursive_listing(&with_block(100, header, 2), Utc::now());
+            let submissions = parsed.unwrap().unwrap();
+            assert_eq!(submissions.len(), 100, "{header}");
+            assert!(submissions.iter().all(|s| s.pkg_name.starts_with('p')));
+            // With a big block, too many lines are skipped.
+            let parsed = parse_recursive_listing(&with_block(100, header, 10), Utc::now());
+            assert!(parsed.is_err(), "{header}");
+        }
+        assert!(is_valid_folder("/incoming"));
+        assert!(is_valid_folder("/incoming/KH/sub"));
+    }
+
+    #[test]
+    fn malformed_header_deeper_than_max_depth_is_ignored() {
+        // Depth 3, so the block is ignored without validating or counting it.
+        let lines = with_block(3, "/incoming/KH/sub/../x:", 50);
+        let submissions = parse_recursive_listing(&lines, Utc::now())
+            .unwrap()
+            .unwrap();
+        assert_eq!(submissions.len(), 3);
+    }
+
+    #[test]
+    fn find_prefers_the_most_recent_file() {
+        let listing = [
+            "/incoming/archive:",
+            "-rw-r--r--    1 1027     1001          200 Jan 15  2024 pkg_1.0.tar.gz",
+            "/incoming/waiting:",
+            "-rw-r--r--    1 1027     1001          300 Jan 16  2024 pkg_1.0.tar.gz",
+            "-rw-r--r--    1 1027     1001          300 Jan 16  2024 other_1.0.tar.gz",
+        ];
+        let snapshot = Snapshot {
+            submissions: parse_recursive_listing(&listing, Utc::now())
+                .unwrap()
+                .unwrap(),
+            ..Snapshot::empty()
+        };
+        assert_eq!(snapshot.find("pkg", "1.0").unwrap().folder, "waiting");
+        assert!(snapshot.find("pkg", "2.0").is_none());
+        assert_eq!(
+            snapshot.find("other", "1.0").unwrap().ftp_path(),
+            "/incoming/waiting/other_1.0.tar.gz"
         );
     }
 

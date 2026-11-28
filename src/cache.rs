@@ -4,7 +4,11 @@
 //! start), when they wait for the in-flight capture for at most `cold_start_wait`. Refreshes
 //! are only started by requests, so there is no CRAN traffic while nobody visits.
 
-use crate::snapshot::{Abort, Snapshot};
+use crate::{
+    client::{Client, ClientCounters},
+    ftp::Abort,
+    snapshot::Snapshot,
+};
 use std::{
     fmt,
     sync::{
@@ -65,6 +69,8 @@ struct Counters {
     snap_requests: AtomicU64,
     captures: AtomicU64,
     failed_captures: AtomicU64,
+    /// `/snap` and `/pretest` requests per client class.
+    clients: ClientCounters,
 }
 
 struct State {
@@ -110,6 +116,11 @@ impl SnapshotCache {
     /// Returns the current snapshot and starts a background refresh if it is stale.
     pub async fn get(self: &Arc<Self>) -> Lookup {
         self.counters.snap_requests.fetch_add(1, Ordering::Relaxed);
+        self.get_uncounted().await
+    }
+
+    /// Like `get`, but not counted as a `/snap` request.
+    pub async fn get_uncounted(self: &Arc<Self>) -> Lookup {
         self.refresh_if_stale();
 
         let mut rx = self.state.subscribe();
@@ -121,7 +132,7 @@ impl SnapshotCache {
                 .await
                 .is_err()
             {
-                tracing::warn!("First capture still running; serving empty snapshot");
+                tracing::warn!("First capture still running; answering without a snapshot");
             }
         }
 
@@ -141,6 +152,11 @@ impl SnapshotCache {
         }
     }
 
+    /// Counts a `/snap` or `/pretest` request from `client`.
+    pub fn record_client(&self, client: Client) {
+        self.counters.clients.record(client);
+    }
+
     /// Logs the usage counters.
     pub fn log_counters(&self) {
         let c = &self.counters;
@@ -148,6 +164,11 @@ impl SnapshotCache {
             snap_requests = c.snap_requests.load(Ordering::Relaxed),
             captures = c.captures.load(Ordering::Relaxed),
             failed_captures = c.failed_captures.load(Ordering::Relaxed),
+            client_site = c.clients.get(Client::Site),
+            client_dev = c.clients.get(Client::Dev),
+            client_browser = c.clients.get(Client::Browser),
+            client_other_origin = c.clients.get(Client::OtherOrigin),
+            client_script = c.clients.get(Client::Script),
             "Usage since start"
         );
     }
