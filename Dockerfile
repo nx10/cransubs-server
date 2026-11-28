@@ -1,14 +1,16 @@
-FROM rust:bookworm as builder
+# Builder and runtime must use the same Debian release so their glibc versions match.
+FROM rust:1-trixie AS builder
 
 WORKDIR /usr/src/app
 COPY . .
-# Will build and cache the binary and dependent crates in release mode
-RUN --mount=type=cache,target=/usr/local/cargo,from=rust:latest,source=/usr/local/cargo \
-    --mount=type=cache,target=target \
+# Cache the crate registry, git checkouts and build artifacts between builds
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/usr/src/app/target \
     cargo build --release && mv ./target/release/cransubs ./cransubs
 
 # Runtime image
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 
 # Run as "app" user
 RUN useradd -ms /bin/bash app
@@ -16,8 +18,6 @@ RUN useradd -ms /bin/bash app
 USER app
 WORKDIR /app
 
-# Get compiled binaries from builder's cargo install directory
 COPY --from=builder /usr/src/app/cransubs /app/cransubs
 
-# Run the app
-CMD ./cransubs
+CMD ["./cransubs"]

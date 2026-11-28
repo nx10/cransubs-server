@@ -18,7 +18,11 @@ type = "requests"
 hard_limit = 25
 soft_limit = 20
 
+# "/" does not touch CRAN, so health checks never trigger an FTP capture.
 [[http_service.checks]]
-grace_period = "1s"
+method = "GET"
+path = "/"
+grace_period = "5s"
 interval = "15s"
 timeout = "2s"
+
