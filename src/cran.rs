@@ -7,11 +7,11 @@
 //! the Archive listing is only fetched again when PACKAGES changed: a package only moves into
 //! or out of "archived but not current" when PACKAGES changes too.
 
-use crate::ftp::{self, Abort};
+use crate::{cache::Abort, snapshot::percent_decode};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use flate2::write::GzDecoder;
-use reqwest::{StatusCode, header};
+use reqwest::{RequestBuilder, Response, StatusCode, header};
 use serde::Serialize;
 use std::{
     collections::HashSet,
@@ -22,13 +22,18 @@ use std::{
 use tokio::sync::watch;
 
 const PACKAGES_URL: &str = "https://cran.r-project.org/src/contrib/PACKAGES.gz";
-const ARCHIVE_PATH: &str = "/pub/R/src/contrib/Archive/";
+const ARCHIVE_URL: &str = "https://cran.r-project.org/src/contrib/Archive/";
 /// Upper bound for the compressed PACKAGES download (it is about 2 MB).
 const MAX_PACKAGES_GZ_BYTES: u64 = 32 << 20;
 /// Overall timeout for fetching PACKAGES.gz.
 const PACKAGES_TIMEOUT: Duration = Duration::from_secs(60);
-/// Deadline for the Archive `NLST` session.
-const ARCHIVE_DEADLINE: Duration = Duration::from_secs(60);
+/// Upper bound for the Archive listing as received (about 300 KB gzipped, 6 MB plain).
+const MAX_ARCHIVE_BYTES: u64 = 64 << 20;
+/// Overall timeout for fetching the Archive listing.
+const ARCHIVE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Archive listing rows are about 200 bytes; the link comes early, so the rest of longer
+/// lines is dropped.
+const MAX_ARCHIVE_LINE_BYTES: usize = 1024;
 /// The only fields read from PACKAGES are short, so longer lines are truncated.
 const MAX_LINE_BYTES: usize = 256;
 
@@ -51,34 +56,39 @@ pub struct Publication {
     pub pkg_version: String,
 }
 
+type Names = HashSet<Box<str>>;
+
 /// The classification data.
 #[derive(Debug, Default)]
 pub struct Enrichment {
-    current: HashSet<Box<str>>,
-    /// Archived packages that are not current.
-    archived_only: HashSet<Box<str>>,
+    current: Names,
+    /// All packages with an Archive folder, current ones included. Kept as is (and shared
+    /// with the next refresh) while the Archive listing is unchanged.
+    archived: Arc<Names>,
     latest_publication: Option<Publication>,
 }
 
 impl Enrichment {
-    fn new(packages: PackagesIndex, archive: impl IntoIterator<Item = String>) -> Self {
-        let mut archived_only: HashSet<Box<str>> = archive
-            .into_iter()
-            .filter(|name| !packages.names.contains(name.as_str()))
-            .map(String::into_boxed_str)
-            .collect();
-        archived_only.shrink_to_fit();
+    fn new(packages: PackagesIndex, archived: Arc<Names>) -> Self {
         Enrichment {
             current: packages.names,
-            archived_only,
+            archived,
             latest_publication: packages.latest_publication,
         }
+    }
+
+    /// The number of archived packages that are not current.
+    fn archived_only(&self) -> usize {
+        self.archived
+            .iter()
+            .filter(|name| !self.current.contains(*name))
+            .count()
     }
 
     pub fn kind(&self, pkg_name: &str) -> Kind {
         if self.current.contains(pkg_name) {
             Kind::Update
-        } else if self.archived_only.contains(pkg_name) {
+        } else if self.archived.contains(pkg_name) {
             Kind::Unarchival
         } else {
             Kind::New
@@ -93,7 +103,7 @@ impl Enrichment {
 /// What PACKAGES provides: the set of package names and the latest publication.
 #[derive(Debug, Default)]
 pub struct PackagesIndex {
-    names: HashSet<Box<str>>,
+    names: Names,
     latest_publication: Option<Publication>,
 }
 
@@ -125,13 +135,7 @@ impl PackagesParser {
 
     fn end_line(&mut self) {
         let mut line = std::mem::take(&mut self.line);
-        self.parse_line(
-            line.strip_suffix(
-                b"
-",
-            )
-            .unwrap_or(&line),
-        );
+        self.parse_line(line.strip_suffix(b"\r").unwrap_or(&line));
         line.clear();
         self.line = line;
         self.truncated = false;
@@ -218,51 +222,103 @@ fn parse_published(value: &str) -> Option<DateTime<Utc>> {
         .map(|t| t.and_utc())
 }
 
-enum PackagesFetch {
+/// The validators of a fetched resource, for conditional GETs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Validators {
+    etag: Option<String>,
+    last_modified: Option<String>,
+}
+
+impl Validators {
+    fn of(response: &Response) -> Self {
+        let get = |name| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        };
+        Validators {
+            etag: get(header::ETAG),
+            last_modified: get(header::LAST_MODIFIED),
+        }
+    }
+
+    fn apply(&self, mut request: RequestBuilder) -> RequestBuilder {
+        if let Some(etag) = &self.etag {
+            request = request.header(header::IF_NONE_MATCH, etag);
+        }
+        if let Some(last_modified) = &self.last_modified {
+            request = request.header(header::IF_MODIFIED_SINCE, last_modified);
+        }
+        request
+    }
+}
+
+/// The result of a conditional GET.
+enum Fetched<T> {
     NotModified,
     Modified {
-        index: PackagesIndex,
-        etag: Option<String>,
-        /// Compressed bytes received.
+        data: T,
+        validators: Validators,
+        /// Bytes received.
         bytes: u64,
     },
 }
 
-/// Downloads PACKAGES.gz, decompressing and parsing it chunk by chunk.
-async fn fetch_packages(client: &reqwest::Client, etag: Option<&str>) -> Result<PackagesFetch> {
-    let mut request = client.get(PACKAGES_URL).timeout(PACKAGES_TIMEOUT);
-    if let Some(etag) = etag {
-        request = request.header(header::IF_NONE_MATCH, etag);
+/// Sends `request`; `Ok(None)` on 304, otherwise the successful response.
+async fn send(request: RequestBuilder, what: &str) -> Result<Option<Response>> {
+    let response = request
+        .send()
+        .await
+        .with_context(|| format!("GET {what} failed"))?;
+    let status = response.status();
+    if status == StatusCode::NOT_MODIFIED {
+        return Ok(None);
     }
-    let mut response = request.send().await.context("GET PACKAGES.gz failed")?;
-    if response.status() == StatusCode::NOT_MODIFIED {
-        return Ok(PackagesFetch::NotModified);
+    if !status.is_success() {
+        bail!("GET {what} returned {status}");
     }
-    let response_status = response.status();
-    if !response_status.is_success() {
-        bail!("GET PACKAGES.gz returned {response_status}");
-    }
-    let etag = response
-        .headers()
-        .get(header::ETAG)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
+    Ok(Some(response))
+}
 
-    let mut decoder = GzDecoder::new(PackagesParser::default());
+/// Streams the body of `response` into `sink`, failing beyond `max_bytes`. Returns the sink
+/// and the number of bytes received.
+async fn stream_body<W: Write>(
+    mut response: Response,
+    mut sink: W,
+    max_bytes: u64,
+    what: &str,
+) -> Result<(W, u64)> {
     let mut bytes = 0;
     while let Some(chunk) = response
         .chunk()
         .await
-        .context("reading PACKAGES.gz failed")?
+        .with_context(|| format!("reading {what} failed"))?
     {
         bytes += chunk.len() as u64;
-        if bytes > MAX_PACKAGES_GZ_BYTES {
-            bail!("PACKAGES.gz is larger than {MAX_PACKAGES_GZ_BYTES} bytes");
+        if bytes > max_bytes {
+            bail!("{what} is larger than {max_bytes} bytes");
         }
-        decoder
-            .write_all(&chunk)
-            .context("decompressing PACKAGES.gz failed")?;
+        sink.write_all(&chunk)
+            .with_context(|| format!("decompressing {what} failed"))?;
     }
+    Ok((sink, bytes))
+}
+
+/// Downloads PACKAGES.gz, decompressing and parsing it chunk by chunk.
+async fn fetch_packages(
+    client: &reqwest::Client,
+    validators: &Validators,
+) -> Result<Fetched<PackagesIndex>> {
+    let request = validators.apply(client.get(PACKAGES_URL).timeout(PACKAGES_TIMEOUT));
+    let Some(response) = send(request, "PACKAGES.gz").await? else {
+        return Ok(Fetched::NotModified);
+    };
+    let validators = Validators::of(&response);
+    let decoder = GzDecoder::new(PackagesParser::default());
+    let (decoder, bytes) =
+        stream_body(response, decoder, MAX_PACKAGES_GZ_BYTES, "PACKAGES.gz").await?;
     let parser = decoder
         .finish()
         .context("decompressing PACKAGES.gz failed")?;
@@ -270,15 +326,126 @@ async fn fetch_packages(client: &reqwest::Client, etag: Option<&str>) -> Result<
     if index.names.is_empty() {
         bail!("PACKAGES.gz lists no packages");
     }
-    Ok(PackagesFetch::Modified { index, etag, bytes })
+    Ok(Fetched::Modified {
+        data: index,
+        validators,
+        bytes,
+    })
 }
 
-async fn fetch_archive(abort: Abort) -> Result<Vec<String>> {
-    let names = ftp::nlst(ARCHIVE_PATH.to_owned(), abort, ARCHIVE_DEADLINE).await?;
+/// Downloads the HTML listing of `src/contrib/Archive/` (gzip-compressed if the server
+/// agrees), keeping only the folder names.
+async fn fetch_archive(
+    client: &reqwest::Client,
+    validators: &Validators,
+) -> Result<Fetched<Names>> {
+    let request = validators.apply(
+        client
+            .get(ARCHIVE_URL)
+            .timeout(ARCHIVE_TIMEOUT)
+            .header(header::ACCEPT_ENCODING, "gzip"),
+    );
+    let Some(response) = send(request, "Archive/").await? else {
+        return Ok(Fetched::NotModified);
+    };
+    let validators = Validators::of(&response);
+    let gzipped = response
+        .headers()
+        .get(header::CONTENT_ENCODING)
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"gzip"));
+    let (parser, bytes) = if gzipped {
+        let decoder = GzDecoder::new(ArchiveParser::default());
+        let (decoder, bytes) =
+            stream_body(response, decoder, MAX_ARCHIVE_BYTES, "Archive/").await?;
+        let parser = decoder.finish().context("decompressing Archive/ failed")?;
+        (parser, bytes)
+    } else {
+        stream_body(
+            response,
+            ArchiveParser::default(),
+            MAX_ARCHIVE_BYTES,
+            "Archive/",
+        )
+        .await?
+    };
+    let names = parser.finish();
     if names.is_empty() {
-        bail!("NLST {ARCHIVE_PATH} returned no names");
+        bail!("the Archive/ listing has no folders");
     }
-    Ok(names)
+    Ok(Fetched::Modified {
+        data: names,
+        validators,
+        bytes,
+    })
+}
+
+/// A streaming parser for an Apache directory listing that collects the folder names (rows
+/// linking to `name/`).
+#[derive(Default)]
+struct ArchiveParser {
+    line: Vec<u8>,
+    truncated: bool,
+    names: Names,
+}
+
+impl ArchiveParser {
+    fn finish(mut self) -> Names {
+        self.end_line();
+        self.names.shrink_to_fit();
+        self.names
+    }
+
+    fn end_line(&mut self) {
+        if let Some(name) = std::str::from_utf8(&self.line)
+            .ok()
+            .and_then(archive_folder)
+        {
+            self.names.insert(name.into_boxed_str());
+        }
+        self.line.clear();
+        self.truncated = false;
+    }
+}
+
+/// The folder a listing row links to, e.g. `A3` for `<tr><td ...><a href="A3/">A3/</a>...`.
+fn archive_folder(line: &str) -> Option<String> {
+    let line = line.trim_start();
+    if !line.starts_with("<tr><td") {
+        return None;
+    }
+    let (_, rest) = line.split_once("<a href=\"")?;
+    let (href, _) = rest.split_once('"')?;
+    let name = href.strip_suffix('/')?;
+    // Skips the parent directory (an absolute link) and anything unexpected.
+    if name.is_empty() || name.contains(['/', '?']) {
+        return None;
+    }
+    percent_decode(name).ok()
+}
+
+impl Write for ArchiveParser {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        for piece in buf.split_inclusive(|&b| b == b'\n') {
+            let (content, complete) = match piece.strip_suffix(b"\n") {
+                Some(content) => (content, true),
+                None => (piece, false),
+            };
+            if !self.truncated {
+                let room = MAX_ARCHIVE_LINE_BYTES.saturating_sub(self.line.len());
+                self.line
+                    .extend_from_slice(&content[..content.len().min(room)]);
+                self.truncated = content.len() > room;
+            }
+            if complete {
+                self.end_line();
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 pub struct Config {
@@ -299,11 +466,12 @@ pub struct EnrichmentCache {
 #[derive(Default)]
 struct State {
     data: Option<Arc<Enrichment>>,
-    /// The ETag of the PACKAGES.gz that `data` was built from.
-    etag: Option<String>,
+    /// The validators of the PACKAGES.gz and Archive listing that `data` was built from.
+    packages: Validators,
+    archive: Validators,
     checked_at: Option<Instant>,
     failed_at: Option<Instant>,
-    /// The in-flight refresh, if any; its Archive `NLST` can be aborted.
+    /// The in-flight refresh, if any.
     refresh: Option<Abort>,
 }
 
@@ -342,7 +510,7 @@ impl EnrichmentCache {
         self.current()
     }
 
-    /// Aborts the in-flight refresh's FTP session, if any (used on shutdown).
+    /// Aborts the in-flight refresh, if any (used on shutdown).
     pub fn abort_refresh(&self) {
         if let Some(abort) = &self.state.borrow().refresh {
             abort.abort();
@@ -359,22 +527,27 @@ impl EnrichmentCache {
             }
             let abort = Abort::default();
             s.refresh = Some(abort.clone());
-            started = Some((abort, s.data.is_some().then(|| s.etag.clone()).flatten()));
+            let previous = s.data.as_ref().map(|data| Previous {
+                packages: s.packages.clone(),
+                archive: s.archive.clone(),
+                archived: Arc::clone(&data.archived),
+            });
+            started = Some((abort, previous));
             true
         });
-        if let Some((abort, etag)) = started {
-            tokio::spawn(Arc::clone(self).refresh(abort, etag));
+        if let Some((abort, previous)) = started {
+            abort.spawn(Arc::clone(self).refresh(previous));
         }
     }
 
-    async fn refresh(self: Arc<Self>, abort: Abort, etag: Option<String>) {
+    async fn refresh(self: Arc<Self>, previous: Option<Previous>) {
         // Releases the refresh slot even if this task panics or is cancelled.
         let mut guard = RefreshGuard {
             state: &self.state,
             finished: false,
         };
         let started = Instant::now();
-        let result = self.fetch(abort, etag).await;
+        let result = self.fetch(previous).await;
         let now = Instant::now();
         let duration_ms = now.duration_since(started).as_millis();
 
@@ -385,13 +558,17 @@ impl EnrichmentCache {
             Ok(Refreshed::Modified {
                 data,
                 packages_bytes,
+                archive_status,
+                archive_bytes,
                 ..
             }) => tracing::info!(
                 duration_ms,
                 packages_status = 200,
                 packages_bytes,
+                archive_status,
+                archive_bytes,
                 current = data.current.len(),
-                archived_only = data.archived_only.len(),
+                archived_only = data.archived_only(),
                 latest_publication = ?data.latest_publication.as_ref().map(|p| p.time),
                 "Enrichment refreshed"
             ),
@@ -408,9 +585,16 @@ impl EnrichmentCache {
             s.refresh = None;
             match result {
                 Ok(refreshed) => {
-                    if let Refreshed::Modified { data, etag, .. } = refreshed {
-                        s.data = Some(Arc::new(data));
-                        s.etag = etag;
+                    if let Refreshed::Modified {
+                        data,
+                        packages,
+                        archive,
+                        ..
+                    } = refreshed
+                    {
+                        s.data = Some(Arc::from(data));
+                        s.packages = packages;
+                        s.archive = archive;
                     }
                     s.checked_at = Some(now);
                     s.failed_at = None;
@@ -421,34 +605,74 @@ impl EnrichmentCache {
         guard.finished = true;
     }
 
-    /// With an ETag (i.e. existing data), PACKAGES is checked first and the Archive listing
-    /// is only fetched if it changed. Without one, both are fetched concurrently. Either
-    /// both succeed or the refresh fails, so the data stays consistent.
-    async fn fetch(&self, abort: Abort, etag: Option<String>) -> Result<Refreshed> {
-        let (packages, archive) = match etag {
-            Some(etag) => match fetch_packages(&self.client, Some(&etag)).await? {
-                PackagesFetch::NotModified => return Ok(Refreshed::NotModified),
-                modified => (modified, fetch_archive(abort).await?),
+    /// With existing data, PACKAGES is checked first (conditional GET) and the Archive listing
+    /// is only fetched if it changed, again conditionally. Without data, both are fetched
+    /// concurrently. Either both succeed or the refresh fails, so the data stays consistent.
+    async fn fetch(&self, previous: Option<Previous>) -> Result<Refreshed> {
+        let client = &self.client;
+        let (packages, archive, previous_archive) = match previous {
+            Some(previous) => match fetch_packages(client, &previous.packages).await? {
+                Fetched::NotModified => return Ok(Refreshed::NotModified),
+                modified => (
+                    modified,
+                    fetch_archive(client, &previous.archive).await?,
+                    Some((previous.archived, previous.archive)),
+                ),
             },
-            None => tokio::try_join!(fetch_packages(&self.client, None), fetch_archive(abort))?,
+            None => {
+                let none = Validators::default();
+                let (packages, archive) =
+                    tokio::try_join!(fetch_packages(client, &none), fetch_archive(client, &none))?;
+                (packages, archive, None)
+            }
         };
-        let PackagesFetch::Modified { index, etag, bytes } = packages else {
-            bail!("unexpected 304 for an unconditional GET of PACKAGES.gz");
+        let Fetched::Modified {
+            data: index,
+            validators: packages,
+            bytes: packages_bytes,
+        } = packages
+        else {
+            bail!("unexpected 304 for PACKAGES.gz");
+        };
+        let (archived, archive, archive_status, archive_bytes) = match (archive, previous_archive) {
+            (
+                Fetched::Modified {
+                    data,
+                    validators,
+                    bytes,
+                },
+                _,
+            ) => (Arc::new(data), validators, 200, bytes),
+            (Fetched::NotModified, Some((archived, validators))) => (archived, validators, 304, 0),
+            (Fetched::NotModified, None) => bail!("unexpected 304 for Archive/"),
         };
         Ok(Refreshed::Modified {
-            data: Enrichment::new(index, archive),
-            etag,
-            packages_bytes: bytes,
+            data: Box::new(Enrichment::new(index, archived)),
+            packages,
+            archive,
+            packages_bytes,
+            archive_status,
+            archive_bytes,
         })
     }
+}
+
+/// What a refresh with existing data needs from it.
+struct Previous {
+    packages: Validators,
+    archive: Validators,
+    archived: Arc<Names>,
 }
 
 enum Refreshed {
     NotModified,
     Modified {
-        data: Enrichment,
-        etag: Option<String>,
+        data: Box<Enrichment>,
+        packages: Validators,
+        archive: Validators,
         packages_bytes: u64,
+        archive_status: u16,
+        archive_bytes: u64,
     },
 }
 
@@ -548,14 +772,8 @@ mod tests {
     #[test]
     fn handles_crlf_and_missing_final_newline() {
         let content = concat!(
-            "Package: a
-Version: 1
-Published: 2026-01-01 00:00:00 UTC
-
-",
-            "Package: b
-Version: 2
-Published: 2026-01-02 00:00:00 UTC",
+            "Package: a\r\nVersion: 1\r\nPublished: 2026-01-01 00:00:00 UTC\r\n\r\n",
+            "Package: b\r\nVersion: 2\r\nPublished: 2026-01-02 00:00:00 UTC",
         );
         let index = parse_packages(content.as_bytes());
         assert_eq!(index.names.len(), 2);
@@ -590,9 +808,9 @@ Published: 2026-01-02 00:00:00 UTC",
     #[test]
     fn classifies_submissions() {
         let index = parse_packages(PACKAGES.as_bytes());
-        // Archive dirs from CRAN's NLST (2026-11-28): current packages appear there too.
-        let archive = ["A3", "AalenJohansen", "MASS", "dlm.ext", "plyr2"].map(str::to_owned);
-        let enrichment = Enrichment::new(index, archive);
+        // Archive folders on CRAN (2026-11-28): current packages appear there too.
+        let archive = ["A3", "AalenJohansen", "MASS", "dlm.ext", "plyr2"];
+        let enrichment = Enrichment::new(index, Arc::new(archive.map(Box::from).into()));
         assert_eq!(enrichment.kind("zoo"), Kind::Update);
         assert_eq!(enrichment.kind("AalenJohansen"), Kind::Update);
         assert_eq!(enrichment.kind("A3"), Kind::Unarchival);
@@ -600,8 +818,49 @@ Published: 2026-01-02 00:00:00 UTC",
         assert_eq!(enrichment.kind("brandnew"), Kind::New);
         // Names are case-sensitive, as on CRAN.
         assert_eq!(enrichment.kind("Zoo"), Kind::New);
-        // Only archived-but-not-current names are stored.
-        assert_eq!(enrichment.archived_only.len(), 3);
+        assert_eq!(enrichment.archived_only(), 3);
+    }
+
+    /// Rows from CRAN's `src/contrib/Archive/` listing (2026-12-22).
+    const ARCHIVE: &str = concat!(
+        "<html><head><title>Index of /src/contrib/Archive</title></head><body>\n",
+        "<table>\n",
+        "   <tr><th valign=\"top\"><img src=\"/icons/blank.gif\" alt=\"[ICO]\"></th><th><a href=\"?C=N;O=D\">Name</a></th></tr>\n",
+        "<tr><td valign=\"top\"><img src=\"/icons/back.gif\" alt=\"[PARENTDIR]\"></td><td><a href=\"/src/contrib/\">Parent Directory</a></td><td>&nbsp;</td><td align=\"right\">  - </td><td>&nbsp;</td></tr>\n",
+        "<tr><td valign=\"top\"><img src=\"/icons/folder.gif\" alt=\"[DIR]\"></td><td><a href=\"A3/\">A3/</a></td><td align=\"right\">2015-08-16 23:05  </td><td align=\"right\">  - </td><td>&nbsp;</td></tr>\n",
+        "<tr><td valign=\"top\"><img src=\"/icons/folder.gif\" alt=\"[DIR]\"></td><td><a href=\"dlm.ext/\">dlm.ext/</a></td><td align=\"right\">2024-01-09 10:01  </td><td align=\"right\">  - </td><td>&nbsp;</td></tr>\n",
+        "<tr><td valign=\"top\"><img src=\"/icons/folder.gif\" alt=\"[DIR]\"></td><td><a href=\"a%2Bb/\">a+b/</a></td><td align=\"right\">2024-01-09 10:01  </td><td align=\"right\">  - </td><td>&nbsp;</td></tr>\n",
+        "<tr><td valign=\"top\"><img src=\"/icons/unknown.gif\" alt=\"[   ]\"></td><td><a href=\"README\">README</a></td><td align=\"right\">2024-01-09 10:01  </td><td align=\"right\">1.2K</td><td>&nbsp;</td></tr>\n",
+        "   <tr><th colspan=\"5\"><hr></th></tr>\n",
+        "</table></body></html>\n",
+    );
+
+    #[test]
+    fn parses_archive_listing_in_any_chunks() {
+        for chunk_size in [1, 3, 64, 4096] {
+            let mut parser = ArchiveParser::default();
+            for chunk in ARCHIVE.as_bytes().chunks(chunk_size) {
+                parser.write_all(chunk).unwrap();
+            }
+            let mut names: Vec<_> = parser.finish().into_iter().collect();
+            names.sort_unstable();
+            assert_eq!(names, ["A3".into(), "a+b".into(), "dlm.ext".into()]);
+        }
+    }
+
+    #[test]
+    fn archive_rows_must_link_to_a_folder() {
+        assert_eq!(
+            archive_folder(r#"<tr><td><a href="x/">x/</a>"#).as_deref(),
+            Some("x")
+        );
+        assert_eq!(archive_folder(r#"<tr><td><a href="/">Parent</a>"#), None);
+        assert_eq!(archive_folder(r#"<tr><td><a href="a/b/">a/b/</a>"#), None);
+        assert_eq!(
+            archive_folder(r#"<tr><th><a href="?C=N;O=D/">Name</a>"#),
+            None
+        );
+        assert_eq!(archive_folder(r#"<a href="x/">x/</a>"#), None);
     }
 
     #[test]
