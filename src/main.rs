@@ -1,7 +1,6 @@
 mod cache;
 mod client;
 mod cran;
-mod ftp;
 mod pretest;
 mod snapshot;
 
@@ -169,7 +168,7 @@ async fn pretest(
     // Only outcome, timing and a coarse error kind: which package a client looks at, server
     // replies and paths are not logged.
     let error = lookup.error.map(|kind| kind.to_string());
-    let mdtm_offset_s = lookup.mdtm_offset_s;
+    let mtime_offset_s = lookup.mtime_offset_s;
     let (cached, shared) = (lookup.cached, lookup.shared);
     match lookup.outcome {
         Outcome::Failed | Outcome::Busy => tracing::warn!(
@@ -177,7 +176,7 @@ async fn pretest(
             duration_ms,
             cached,
             shared,
-            mdtm_offset_s,
+            mtime_offset_s,
             error,
             client,
             agent,
@@ -188,7 +187,7 @@ async fn pretest(
             duration_ms,
             cached,
             shared,
-            mdtm_offset_s,
+            mtime_offset_s,
             client,
             agent,
             "GET /pretest"
@@ -249,7 +248,7 @@ fn main() {
         .build()
         .expect("Failed to build the Tokio runtime");
     runtime.block_on(run());
-    // Don't wait for blocking FTP tasks (e.g. a pretest MDTM) still running on shutdown.
+    // Don't wait for blocking tasks still running on shutdown.
     runtime.shutdown_timeout(Duration::from_secs(1));
 }
 
@@ -285,11 +284,14 @@ async fn run() {
         .build()
         .expect("Failed to build the HTTP client");
 
-    let cache = SnapshotCache::new(cache::Config {
-        ttl,
-        retry_backoff: RETRY_BACKOFF,
-        cold_start_wait: COLD_START_WAIT,
-    });
+    let cache = SnapshotCache::new(
+        cache::Config {
+            ttl,
+            retry_backoff: RETRY_BACKOFF,
+            cold_start_wait: COLD_START_WAIT,
+        },
+        client.clone(),
+    );
     let enrichment = EnrichmentCache::new(
         cran::Config {
             ttl: enrichment_ttl,
@@ -327,8 +329,7 @@ async fn run() {
             let enrichment = Arc::clone(&enrichment);
             async move {
                 shutdown_signal().await;
-                // Unblock requests waiting for a first capture, and let the runtime exit
-                // without waiting for the blocking FTP tasks.
+                // Unblock requests waiting for a first capture.
                 cache.abort_refresh();
                 enrichment.abort_refresh();
             }

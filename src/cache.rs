@@ -6,18 +6,35 @@
 
 use crate::{
     client::{Client, ClientCounters},
-    ftp::Abort,
     snapshot::Snapshot,
 };
 use std::{
     fmt,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
-use tokio::sync::watch;
+use tokio::{sync::watch, task::AbortHandle};
+
+/// Aborts a spawned background refresh, e.g. on shutdown.
+#[derive(Clone, Debug, Default)]
+pub struct Abort(Arc<OnceLock<AbortHandle>>);
+
+impl Abort {
+    /// Spawns `task`, to be aborted by `abort`.
+    pub fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
+        let handle = tokio::spawn(task);
+        let _ = self.0.set(handle.abort_handle());
+    }
+
+    pub fn abort(&self) {
+        if let Some(handle) = self.0.get() {
+            handle.abort();
+        }
+    }
+}
 
 pub struct Config {
     /// How long a captured snapshot counts as fresh.
@@ -30,6 +47,7 @@ pub struct Config {
 
 pub struct SnapshotCache {
     config: Config,
+    client: reqwest::Client,
     state: watch::Sender<State>,
     counters: Counters,
 }
@@ -96,9 +114,10 @@ impl State {
 }
 
 impl SnapshotCache {
-    pub fn new(config: Config) -> Arc<Self> {
+    pub fn new(config: Config, client: reqwest::Client) -> Arc<Self> {
         Arc::new(Self {
             config,
+            client,
             state: watch::Sender::new(State {
                 snapshot: Arc::new(Snapshot::empty()),
                 captured_at: None,
@@ -194,11 +213,11 @@ impl SnapshotCache {
             true
         });
         if let Some(abort) = started {
-            tokio::spawn(Arc::clone(self).refresh(abort));
+            abort.spawn(Arc::clone(self).refresh());
         }
     }
 
-    async fn refresh(self: Arc<Self>, abort: Abort) {
+    async fn refresh(self: Arc<Self>) {
         // Releases the refresh slot even if this task panics or is cancelled.
         let mut guard = RefreshGuard {
             state: &self.state,
@@ -207,7 +226,7 @@ impl SnapshotCache {
 
         tracing::info!("Capture started");
         let started = Instant::now();
-        let result = Snapshot::capture(abort).await;
+        let result = Snapshot::capture(&self.client).await;
         let now = Instant::now();
         let duration_ms = now.duration_since(started).as_millis();
 

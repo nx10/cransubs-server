@@ -1,6 +1,6 @@
 # CRAN submission tracker server
 
-Backend for [cransubs](https://github.com/nx10/cransubs). It lists the package tarballs in CRAN's incoming FTP queue and serves them as JSON. Each package is tagged as new, update or unarchival. The snapshot is cached for 5 minutes and refreshed in the background, and only while someone is visiting.
+Backend for [cransubs](https://github.com/nx10/cransubs). It lists the package tarballs in CRAN's incoming queue (read from its HTTPS directory listings) and serves them as JSON. Each package is tagged as new, update or unarchival. The snapshot is cached for 5 minutes and refreshed in the background, and only while someone is visiting.
 
 ## Endpoints
 

@@ -1,19 +1,17 @@
 //! Finding a submission's win-builder pretest results.
 //!
 //! win-builder names each pretest dir `<pkg>_<ver>_<YYYYMMDD_HHMMSS>`, after the tarball's
-//! mtime in real Vienna local time (with DST). FTP `LIST` only has minute precision, so the
-//! exact mtime comes from `MDTM`, which CRAN's server reports in a fixed UTC+1. For example,
-//! gpcimcmc has MDTM 2026-08-21 16:34:10, i.e. 15:34:10Z or 17:34:10 CEST, and its dir is
-//! `gpcimcmc_0.1.0_20260821_173410`.
+//! mtime. The listing only has minute precision, so the exact mtime comes from the tarball's
+//! `Last-Modified`. Since about 2026-12-08 15:00Z the name uses UTC (RcensusPkg, modified at
+//! 21:41:31Z on 2026-12-15, has `RcensusPkg_0.1.6_20261215_214131`); before, it used Vienna
+//! local time with DST (gpcimcmc, modified at 15:34:10Z on 2026-08-21, i.e. 17:34:10 CEST,
+//! has `gpcimcmc_0.1.0_20260821_173410`). Both names are tried, UTC first.
 
-use crate::{
-    ftp,
-    snapshot::{Submission, ftp_time_to_utc},
-};
-use anyhow::Result;
-use chrono::{DateTime, NaiveDateTime, Utc};
+use crate::snapshot::Submission;
+use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 use chrono_tz::Europe::Vienna;
-use reqwest::{StatusCode, Url};
+use reqwest::{StatusCode, Url, header};
 use serde::Serialize;
 use std::{
     collections::HashMap,
@@ -21,30 +19,21 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
-use suppaftp::FtpError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 const PRETEST_BASE_URL: &str = "https://win-builder.r-project.org/incoming_pretest/";
-/// How many lookups run at once (each is an FTP session plus up to three HEAD requests).
+/// How many lookups run at once (each is up to five HEAD requests, in four rounds).
 const MAX_CONCURRENT_LOOKUPS: usize = 2;
 /// How many lookup tasks may be queued or running; beyond that, requests get `Busy` at once.
 const MAX_LOOKUP_TASKS: usize = 8;
 /// How long a lookup waits for a free slot before giving up.
 const PERMIT_WAIT: Duration = Duration::from_secs(5);
-/// Deadline of the `MDTM` session, after its DNS lookup (`ftp::CONNECT_TIMEOUT`).
-const MDTM_DEADLINE: Duration = Duration::from_secs(15);
-/// Timeout of each `HEAD`. Two rounds run one after another: the dir, then `Windows/` and
-/// `Debian/` together.
+/// Timeout of each `HEAD`. Up to four rounds run one after another: the tarball on CRAN, the
+/// two candidate pretest dirs, then `Windows/` and `Debian/` together.
 const HEAD_TIMEOUT: Duration = Duration::from_secs(6);
-/// The longest a lookup can take: slot wait + DNS + MDTM session + the wait for an aborted
-/// session + two HEAD rounds, 5 + 10 + 15 + 1 + 2 * 6 = 43 s.
-const WORST_CASE: Duration = Duration::from_secs(
-    PERMIT_WAIT.as_secs()
-        + ftp::CONNECT_TIMEOUT.as_secs()
-        + MDTM_DEADLINE.as_secs()
-        + ftp::ABORT_GRACE.as_secs()
-        + 2 * HEAD_TIMEOUT.as_secs(),
-);
+/// The longest a lookup can take: slot wait + four HEAD rounds, 5 + 4 * 6 = 29 s.
+const WORST_CASE: Duration =
+    Duration::from_secs(PERMIT_WAIT.as_secs() + 4 * HEAD_TIMEOUT.as_secs());
 /// How long a `/pretest` request may take in all, from its start (including a cold start's
 /// wait for the first capture), below the clients' 60 s timeout. A lookup still running then
 /// keeps going and caches its result.
@@ -55,7 +44,7 @@ const _: () = assert!(WORST_CASE.as_secs() < BACKSTOP.as_secs());
 const NOT_FOUND_TTL: Duration = Duration::from_mins(5);
 /// The tarball was moved to another folder; the next snapshot will show where.
 const MOVED_TTL: Duration = Duration::from_secs(60);
-/// Errors are cached too, so clients cannot drive unlimited FTP sessions.
+/// Errors are cached too, so clients cannot drive unlimited requests to CRAN.
 const ERROR_TTL: Duration = Duration::from_secs(30);
 /// All slots were busy; retrying right away would not help.
 const BUSY_TTL: Duration = Duration::from_secs(5);
@@ -82,7 +71,7 @@ impl PretestResult {
 pub enum Outcome {
     /// The dir was checked; `pretest_dir` is `None` if it does not exist (yet).
     Checked(PretestResult),
-    /// `MDTM` found no file at the snapshot's path: it was moved since the capture.
+    /// The tarball is gone from the snapshot's folder (404): it was moved since the capture.
     Moved,
     /// CRAN or win-builder failed or timed out.
     Failed,
@@ -115,7 +104,6 @@ pub enum ErrorKind {
     Connect,
     /// Other I/O errors: reset, unexpected EOF, broken pipe, ...
     Io,
-    FtpReply(u32),
     Http(u16),
     Other,
 }
@@ -126,7 +114,6 @@ impl fmt::Display for ErrorKind {
             ErrorKind::Timeout => f.write_str("timeout"),
             ErrorKind::Connect => f.write_str("connect"),
             ErrorKind::Io => f.write_str("io"),
-            ErrorKind::FtpReply(code) => write!(f, "ftp_reply({code})"),
             ErrorKind::Http(status) => write!(f, "http({status})"),
             ErrorKind::Other => f.write_str("other"),
         }
@@ -160,20 +147,8 @@ impl ErrorKind {
             if let Some(HttpStatus(status)) = cause.downcast_ref() {
                 return ErrorKind::Http(status.as_u16());
             }
-            if cause.is::<ftp::DnsFailed>() {
-                return ErrorKind::Connect;
-            }
-            if cause.is::<ftp::DeadlineExceeded>() || cause.is::<tokio::time::error::Elapsed>() {
+            if cause.is::<tokio::time::error::Elapsed>() {
                 return ErrorKind::Timeout;
-            }
-            if let Some(err) = cause.downcast_ref::<FtpError>() {
-                return match err {
-                    FtpError::UnexpectedResponse(response) => {
-                        ErrorKind::FtpReply(response.status.code())
-                    }
-                    FtpError::ConnectionError(err) => io_kind(err),
-                    _ => ErrorKind::Other,
-                };
             }
             if let Some(err) = cause.downcast_ref::<io::Error>() {
                 return io_kind(err);
@@ -183,7 +158,7 @@ impl ErrorKind {
     }
 }
 
-/// An unexpected HTTP status from win-builder.
+/// An unexpected HTTP status from CRAN or win-builder.
 #[derive(Debug)]
 struct HttpStatus(StatusCode);
 
@@ -202,9 +177,9 @@ pub struct Lookup {
     pub cached: bool,
     /// Answered by joining another request's lookup.
     pub shared: bool,
-    /// `MDTM` (as UTC) minus the snapshot's minute-precision `file_time`, in seconds.
+    /// `Last-Modified` minus the snapshot's minute-precision `file_time`, in seconds.
     /// Should be within 0..60; `None` if cached or unknown.
-    pub mdtm_offset_s: Option<i64>,
+    pub mtime_offset_s: Option<i64>,
     /// What went wrong, for a fresh `Outcome::Failed`.
     pub error: Option<ErrorKind>,
 }
@@ -215,7 +190,7 @@ impl Lookup {
             outcome,
             cached: false,
             shared: false,
-            mdtm_offset_s: None,
+            mtime_offset_s: None,
             error: None,
         }
     }
@@ -428,19 +403,16 @@ impl Pretest {
         )
         .await
         {
-            Ok(Ok(permit)) => Arc::new(permit),
+            Ok(Ok(permit)) => permit,
             Ok(Err(_)) | Err(_) => return Lookup::new(Outcome::Busy),
         };
 
-        // The FTP session keeps a share of the permit until its blocking thread really ends.
-        let mut mdtm_offset_s = None;
+        let mut mtime_offset_s = None;
         let result: Result<Outcome> = async {
-            let Some(mtime) =
-                ftp::mdtm(submission.ftp_path(), MDTM_DEADLINE, Arc::clone(&permit)).await?
-            else {
+            let Some(mtime) = self.last_modified(submission.url()).await? else {
                 return Ok(Outcome::Moved);
             };
-            mdtm_offset_s = Some((ftp_time_to_utc(mtime) - submission.file_time).num_seconds());
+            mtime_offset_s = Some((mtime - submission.file_time).num_seconds());
             let result = self
                 .find(&submission.pkg_name, &submission.pkg_version, mtime)
                 .await?;
@@ -451,14 +423,14 @@ impl Pretest {
 
         match result {
             Ok(outcome) => Lookup {
-                mdtm_offset_s,
+                mtime_offset_s,
                 ..Lookup::new(outcome)
             },
             Err(err) => {
                 // The full error may contain paths, so it is only logged at debug level.
                 tracing::debug!("Pretest lookup failed: {err:#}");
                 Lookup {
-                    mdtm_offset_s,
+                    mtime_offset_s,
                     error: Some(ErrorKind::of(&err)),
                     ..Lookup::new(Outcome::Failed)
                 }
@@ -473,12 +445,35 @@ impl Pretest {
             .map(|cached| cached.outcome.clone())
     }
 
-    /// Checks the pretest dir for MDTM time `mtime`, then its `Windows/` and `Debian/`.
-    async fn find(&self, pkg: &str, ver: &str, mtime: NaiveDateTime) -> Result<PretestResult> {
-        let dir = pretest_dir_name(pkg, ver, mtime);
-        if !self.exists(self.dir_url(&[&dir])).await? {
-            return Ok(PretestResult::NONE);
+    /// `HEAD url`: its `Last-Modified`, or `None` for 404.
+    async fn last_modified(&self, url: Url) -> Result<Option<DateTime<Utc>>> {
+        let response = self.client.head(url).timeout(HEAD_TIMEOUT).send().await?;
+        match response.status() {
+            status if status.is_success() => {}
+            StatusCode::NOT_FOUND => return Ok(None),
+            status => return Err(HttpStatus(status).into()),
         }
+        let value = response
+            .headers()
+            .get(header::LAST_MODIFIED)
+            .context("no Last-Modified")?;
+        let value = value.to_str().context("unreadable Last-Modified")?;
+        parse_http_date(value).map(Some)
+    }
+
+    /// Checks the pretest dir for a tarball modified at `mtime`, then its `Windows/` and
+    /// `Debian/`.
+    async fn find(&self, pkg: &str, ver: &str, mtime: DateTime<Utc>) -> Result<PretestResult> {
+        let mut found = None;
+        for dir in pretest_dir_names(pkg, ver, mtime) {
+            if self.exists(self.dir_url(&[&dir])).await? {
+                found = Some(dir);
+                break;
+            }
+        }
+        let Some(dir) = found else {
+            return Ok(PretestResult::NONE);
+        };
         let (windows, debian) = tokio::try_join!(
             self.exists(self.dir_url(&[&dir, "Windows"])),
             self.exists(self.dir_url(&[&dir, "Debian"])),
@@ -512,76 +507,124 @@ impl Pretest {
     }
 }
 
-/// The pretest dir name for a tarball with MDTM time `mtime`: the same instant in Vienna
-/// local time (with DST).
-fn pretest_dir_name(pkg: &str, ver: &str, mtime: NaiveDateTime) -> String {
-    let local = ftp_time_to_utc(mtime).with_timezone(&Vienna);
-    format!("{pkg}_{ver}_{}", local.format("%Y%m%d_%H%M%S"))
+/// Parses an HTTP date like `Tue, 15 Dec 2026 21:41:31 GMT`.
+fn parse_http_date(value: &str) -> Result<DateTime<Utc>> {
+    DateTime::parse_from_rfc2822(value)
+        .map(|t| t.with_timezone(&Utc))
+        .context("unparsable Last-Modified")
+}
+
+/// The candidate pretest dir names for a tarball modified at `mtime`: that instant in UTC
+/// (current naming), then in Vienna local time with DST (until about 2026-12-08).
+fn pretest_dir_names(pkg: &str, ver: &str, mtime: DateTime<Utc>) -> [String; 2] {
+    const FORMAT: &str = "%Y%m%d_%H%M%S";
+    [
+        format!("{pkg}_{ver}_{}", mtime.format(FORMAT)),
+        format!(
+            "{pkg}_{ver}_{}",
+            mtime.with_timezone(&Vienna).format(FORMAT)
+        ),
+    ]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn naive(s: &str) -> NaiveDateTime {
-        NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").unwrap()
+    fn utc(s: &str) -> DateTime<Utc> {
+        s.parse().unwrap()
+    }
+
+    /// The older, Vienna-time candidate.
+    fn pretest_dir_name(pkg: &str, ver: &str, mtime: DateTime<Utc>) -> String {
+        let [_, vienna] = pretest_dir_names(pkg, ver, mtime);
+        vienna
     }
 
     #[test]
-    fn dir_name_in_winter_equals_mdtm() {
-        // Verified: DemogAnr_0.3.0_20261120_091359 (MDTM 20261120091359; CET = UTC+1).
+    fn current_dir_names_use_utc() {
+        // Verified on win-builder (2026-12-22): Last-Modified 21:41:31Z and 10:40:12Z.
+        let [name, _] = pretest_dir_names("RcensusPkg", "0.1.6", utc("2026-12-15T21:41:31Z"));
+        assert_eq!(name, "RcensusPkg_0.1.6_20261215_214131");
+        let [name, _] = pretest_dir_names("frailtypack", "3.9.1", utc("2026-12-21T10:40:12Z"));
+        assert_eq!(name, "frailtypack_3.9.1_20261221_104012");
+    }
+
+    #[test]
+    fn old_dir_name_in_winter_is_one_hour_after_utc() {
+        // Verified: DemogAnr_0.3.0_20261120_091359 (CET = UTC+1).
         assert_eq!(
-            pretest_dir_name("DemogAnr", "0.3.0", naive("2026-11-20 09:13:59")),
+            pretest_dir_name("DemogAnr", "0.3.0", utc("2026-11-20T08:13:59Z")),
             "DemogAnr_0.3.0_20261120_091359"
         );
     }
 
     #[test]
-    fn dir_name_in_summer_is_one_hour_after_mdtm() {
-        // Verified: MDTM 16:34:10 is 15:34:10Z is 17:34:10 CEST.
+    fn old_dir_name_in_summer_is_two_hours_after_utc() {
+        // Verified: 15:34:10Z is 17:34:10 CEST.
         assert_eq!(
-            pretest_dir_name("gpcimcmc", "0.1.0", naive("2026-08-21 16:34:10")),
+            pretest_dir_name("gpcimcmc", "0.1.0", utc("2026-08-21T15:34:10Z")),
             "gpcimcmc_0.1.0_20260821_173410"
         );
     }
 
     #[test]
-    fn dir_name_follows_vienna_dst_transitions() {
+    fn dir_name_from_last_modified() {
+        let mtime = parse_http_date("Tue, 15 Dec 2026 21:41:31 GMT").unwrap();
+        assert_eq!(mtime, utc("2026-12-15T21:41:31Z"));
+        assert_eq!(
+            pretest_dir_names("RcensusPkg", "0.1.6", mtime),
+            [
+                "RcensusPkg_0.1.6_20261215_214131",
+                "RcensusPkg_0.1.6_20261215_224131"
+            ]
+        );
+        let summer = parse_http_date("Sun, 14 Jun 2026 06:30:14 GMT").unwrap();
+        assert_eq!(
+            pretest_dir_name("ACEP", "1.0", summer),
+            "ACEP_1.0_20260614_083014"
+        );
+        assert!(parse_http_date("yesterday").is_err());
+    }
+
+    #[test]
+    fn old_dir_name_follows_vienna_dst_transitions() {
         // Spring forward on 2026-03-29 at 01:00Z (02:00 CET -> 03:00 CEST).
         assert_eq!(
-            pretest_dir_name("p", "1", naive("2026-03-29 01:59:59")),
+            pretest_dir_name("p", "1", utc("2026-03-29T00:59:59Z")),
             "p_1_20260329_015959"
         );
         assert_eq!(
-            pretest_dir_name("p", "1", naive("2026-03-29 02:00:00")),
+            pretest_dir_name("p", "1", utc("2026-03-29T01:00:00Z")),
             "p_1_20260329_030000"
         );
         // Fall back on 2026-10-25 at 01:00Z (03:00 CEST -> 02:00 CET).
         assert_eq!(
-            pretest_dir_name("p", "1", naive("2026-10-25 01:59:59")),
+            pretest_dir_name("p", "1", utc("2026-10-25T00:59:59Z")),
             "p_1_20261025_025959"
         );
         assert_eq!(
-            pretest_dir_name("p", "1", naive("2026-10-25 02:00:00")),
+            pretest_dir_name("p", "1", utc("2026-10-25T01:00:00Z")),
             "p_1_20261025_020000"
         );
         // Crossing midnight and the year.
         assert_eq!(
-            pretest_dir_name("a.b", "1.0-2", naive("2026-12-31 23:30:05")),
+            pretest_dir_name("a.b", "1.0-2", utc("2026-12-31T22:30:05Z")),
             "a.b_1.0-2_20261231_233005"
         );
         assert_eq!(
-            pretest_dir_name("p", "1", naive("2026-06-30 23:30:00")),
+            pretest_dir_name("p", "1", utc("2026-06-30T22:30:00Z")),
             "p_1_20260701_003000"
         );
     }
 
     #[test]
-    fn mdtm_agrees_with_list_time() {
-        // The verified DemogAnr file_time (from LIST) is 2026-11-20T08:13:00Z.
-        let file_time = "2026-11-20T08:13:00Z".parse::<DateTime<Utc>>().unwrap();
-        let offset = ftp_time_to_utc(naive("2026-11-20 09:13:59")) - file_time;
-        assert_eq!(offset.num_seconds(), 59);
+    fn last_modified_agrees_with_listing_time() {
+        // RcensusPkg is listed at 2026-12-15 22:41 (Vienna), Last-Modified 21:41:31Z.
+        let listed = chrono::NaiveDateTime::parse_from_str("2026-12-15 22:41", "%Y-%m-%d %H:%M");
+        let file_time = crate::snapshot::vienna_to_utc(listed.unwrap());
+        let offset = utc("2026-12-15T21:41:31Z") - file_time;
+        assert_eq!(offset.num_seconds(), 31);
     }
 
     #[test]
@@ -712,7 +755,7 @@ mod tests {
 
     #[test]
     fn worst_case_is_below_the_backstop() {
-        assert_eq!(WORST_CASE, Duration::from_secs(43));
+        assert_eq!(WORST_CASE, Duration::from_secs(29));
         assert!(WORST_CASE < BACKSTOP);
         assert!(BACKSTOP < Duration::from_secs(60));
     }
@@ -720,14 +763,6 @@ mod tests {
     #[test]
     fn errors_map_to_coarse_kinds() {
         let kind = |err: anyhow::Error| ErrorKind::of(&err);
-        let ftp_reply = FtpError::UnexpectedResponse(suppaftp::types::Response::new(
-            suppaftp::Status::NotAvailable,
-            b"421 /incoming/x/secret_1.0.tar.gz".to_vec(),
-        ));
-        assert_eq!(
-            kind(anyhow::Error::from(ftp_reply).context("MDTM failed")),
-            ErrorKind::FtpReply(421)
-        );
         assert_eq!(
             kind(anyhow::Error::from(HttpStatus(
                 StatusCode::SERVICE_UNAVAILABLE
@@ -757,7 +792,6 @@ mod tests {
             assert_eq!(kind(io::Error::from(io_error).into()), ErrorKind::Connect);
         }
         assert_eq!(kind(anyhow::anyhow!("something else")), ErrorKind::Other);
-        assert_eq!(ErrorKind::FtpReply(550).to_string(), "ftp_reply(550)");
         assert_eq!(ErrorKind::Http(503).to_string(), "http(503)");
     }
 
@@ -792,7 +826,7 @@ mod tests {
                         calls.fetch_add(1, Ordering::SeqCst);
                         gate.acquire().await.unwrap().forget();
                         Lookup {
-                            mdtm_offset_s: Some(7),
+                            mtime_offset_s: Some(7),
                             ..Lookup::new(outcome.expect("fake fetch panics"))
                         }
                     })
@@ -838,7 +872,10 @@ mod tests {
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             assert_eq!((first.outcome, second.outcome), (found(), found()));
             assert!(!first.shared && second.shared);
-            assert_eq!((first.mdtm_offset_s, second.mdtm_offset_s), (Some(7), None));
+            assert_eq!(
+                (first.mtime_offset_s, second.mtime_offset_s),
+                (Some(7), None)
+            );
             // Now it is cached.
             let third = pretest.lookup(&sub).await;
             assert!(third.cached);
